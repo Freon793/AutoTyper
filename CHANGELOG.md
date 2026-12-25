@@ -6,6 +6,22 @@
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-25
+
+### Changed
+
+- 根据 Windows 锁定依赖的要求，将构建工具链最低版本说明修正为 Rust 1.88。依赖版本未变，使用 EXE 无需安装 Rust。
+- 测试扩充到 112 项，覆盖原生编辑框中的 10,240 字符读回、目标窗口关闭、配置锁定和参数保存。
+
+### Fixed
+
+- 目标为空或字符、按键消息投递失败时停止，显示已完整发送的字符数。CLI 新增退出码 `4`。
+- 保留 GUI 输入与文本片段首尾的缩进、空格和换行。CRLF、CR、LF 均按一次换行处理，末尾不再额外回车。
+- 按 UTF-16 发送补充平面字符。进度按 Unicode 标量值计数，换行和每一对代理项各计一次，未完成时不会提前显示 100%。
+- 前台窗口中获得焦点的原生 EDIT 控件直接接收文本和控制字符。其他目标保留回车和 Tab 按键消息，修正按键释放标志。
+- GUI 保留输入间隔、行间延迟、倒计时和紧急停止设置。CLI 读取保存的紧急停止偏好，并拒绝无效延迟。
+- 配置先写临时文件再替换。保存失败不再误报成功，已有损坏文件不会被默认值覆盖。
+
 ## [2.1.0] - 2026-10-27
 
 ### Added
@@ -58,7 +74,8 @@
 - GitHub Actions：`ci.yml`（push / PR 时在 windows-latest × Python 3.9 / 3.11 / 3.12 上运行测试）与 `release.yml`（推送 `v*` 标签时构建 EXE 并自动发布到 GitHub Releases）
 - 文档：中英双语 README、使用手册（`docs/USAGE.md`）、需求规格（`docs/SPEC.md`）、Issue 模板
 
-[Unreleased]: https://github.com/Freon793/AutoTyper/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/Freon793/AutoTyper/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/Freon793/AutoTyper/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/Freon793/AutoTyper/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Freon793/AutoTyper/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/Freon793/AutoTyper/releases/tag/v1.0.0

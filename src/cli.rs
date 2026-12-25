@@ -1,11 +1,12 @@
 //! AutoTyper - 命令行模式
 //!
 //! 通过命令行参数控制文本输入。
-//! 退出码约定（与 Python 版一致）：
+//! 退出码约定：
 //! - 0：成功（含 --help、--list-snippets）
 //! - 1：输入错误（文本为空 / 文件不可读 / 片段不存在 / 未指定输入源）
 //! - 2：用法解析错误（argparse 约定）或紧急停止（鼠标移至屏幕四角）
 //! - 3：Ctrl+C 用户中断
+//! - 4：目标不可用或消息投递失败
 
 use crate::config::{ConfigManager, Snippets};
 use crate::engine::InputEngine;
@@ -41,8 +42,7 @@ pub fn split_entry_flag(args: &[String]) -> Option<Vec<String>> {
 }
 
 pub fn help_text() -> String {
-    format!(
-        "\
+    "\
 AutoTyper - 智能字符输入助手
 
 用法: AutoTyper --cli [选项]
@@ -68,7 +68,7 @@ AutoTyper - 智能字符输入助手
   AutoTyper --cli --file answer.md --strip-markdown
   AutoTyper --cli --snippet \"常用代码段\"
 "
-    )
+    .to_owned()
 }
 
 fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -198,17 +198,10 @@ pub fn format_snippet_list(snippets: &Snippets) -> String {
 /// 渲染进度条行（30 格 █/░，与 Python 版一致）
 pub fn progress_line(current: usize, total: usize) -> String {
     let bar_len = 30usize;
-    let percent = if total > 0 {
-        current as f64 / total as f64 * 100.0
-    } else {
-        0.0
-    };
-    let filled = if total > 0 {
-        bar_len * current / total
-    } else {
-        0
-    };
-    let filled = filled.min(bar_len);
+    let percent = crate::engine::progress_percent(current, total);
+    let filled = (bar_len * current.min(total))
+        .checked_div(total)
+        .unwrap_or(0);
     let bar: String = "█"
         .repeat(filled)
         .chars()
@@ -229,7 +222,10 @@ pub enum CancelReason {
 /// 运行 CLI 模式，返回退出码。
 pub fn run_cli(args: &[String]) -> i32 {
     install_ctrl_handler();
+    run_cli_with_target(args, crate::win32::input_target)
+}
 
+fn run_cli_with_target(args: &[String], get_hwnd: impl FnOnce() -> crate::win32::HWND) -> i32 {
     let opts = match parse_args(args) {
         Ok(opts) => opts,
         Err(msg) => {
@@ -295,17 +291,27 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     // 确定参数（命令行优先，其次配置文件）
-    let interval = opts.interval.unwrap_or(config.config.interval).max(0.0);
-    let line_delay = opts.line_delay.unwrap_or(config.config.line_delay).max(0.0);
+    let interval = opts.interval.unwrap_or(config.config.interval);
+    let line_delay = opts.line_delay.unwrap_or(config.config.line_delay);
     let countdown = opts.countdown.unwrap_or(config.config.countdown).max(0);
-    let failsafe = !opts.no_failsafe;
+    let failsafe = config.config.failsafe && !opts.no_failsafe;
+    if Duration::try_from_secs_f64(interval).is_err()
+        || Duration::try_from_secs_f64(line_delay).is_err()
+    {
+        println!("[错误] 输入间隔或行间延迟无效");
+        return 2;
+    }
 
     let engine = InputEngine::new(interval, line_delay);
 
     // 倒计时
     println!("\n{countdown} 秒后开始输入...");
     println!("请将光标放到目标输入框中");
-    println!("紧急停止：鼠标移至屏幕四角 或 Ctrl+C\n");
+    if failsafe {
+        println!("紧急停止：鼠标移至屏幕四角 或 Ctrl+C\n");
+    } else {
+        println!("紧急停止：Ctrl+C\n");
+    }
 
     for i in (1..=countdown).rev() {
         if CTRL_C_PRESSED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -331,12 +337,12 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     println!("\n开始输入");
 
-    let hwnd = InputEngine::get_foreground_window();
+    let hwnd = get_hwnd();
     println!("目标窗口句柄: {hwnd}");
 
     let reason: Cell<Option<CancelReason>> = Cell::new(None);
 
-    let chars_sent = engine.type_text(
+    let result = engine.try_type_text(
         hwnd,
         &text,
         Some(|current: usize, total: usize| {
@@ -356,6 +362,13 @@ pub fn run_cli(args: &[String]) -> i32 {
         }),
     );
 
+    let chars_sent = match result {
+        Ok(sent) => sent,
+        Err(err) => {
+            println!("\n\n[错误] {err}");
+            return 4;
+        }
+    };
     match reason.get() {
         Some(CancelReason::FailSafe) => {
             println!("\n\n紧急停止（鼠标移至屏幕角落）");
@@ -396,6 +409,37 @@ mod tests {
     #[test]
     fn split_entry_flag_absent() {
         assert_eq!(split_entry_flag(&argv(&["--text", "hi"])), None);
+    }
+
+    #[test]
+    fn invalid_delay_cannot_start_input() {
+        for arg in [
+            "--interval=NaN",
+            "--interval=-1",
+            "--line-delay=inf",
+            "--line-delay=1e99",
+        ] {
+            assert_eq!(
+                run_cli_with_target(&argv(&["--text", "x", "--countdown", "0", arg]), || panic!(
+                    "不应获取目标窗口"
+                )),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn closed_target_exits_with_error() {
+        let window = crate::win32::TestWindow::new();
+        let hwnd = window.0;
+        drop(window);
+        assert_eq!(
+            run_cli_with_target(
+                &argv(&["--text", "abc", "--no-failsafe", "--countdown", "0"]),
+                || hwnd
+            ),
+            4
+        );
     }
 
     #[test]
@@ -508,6 +552,7 @@ mod tests {
             progress_line(100, 100),
             format!("[{}] 100.0%", "█".repeat(30))
         );
+        assert!(progress_line(10239, 10240).ends_with("99.9%"));
         // total=0 不 panic
         assert_eq!(progress_line(0, 0), format!("[{}] 0.0%", "░".repeat(30)));
     }

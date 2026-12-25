@@ -2,9 +2,9 @@
 
 # AutoTyper
 
-**智能字符输入助手 — 绕过剪贴板限制，在任何输入框中模拟真实键盘输入**
+**Windows 逐字符输入助手 · 文本片段 · Markdown 转纯文本**
 
-[![Rust 1.74+](https://img.shields.io/badge/rust-1.74+-dea584.svg)](https://www.rust-lang.org/)
+[![Rust 1.88+](https://img.shields.io/badge/rust-1.88+-dea584.svg)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](https://www.microsoft.com/windows)
 [![CI](https://github.com/Freon793/AutoTyper/actions/workflows/ci.yml/badge.svg)](https://github.com/Freon793/AutoTyper/actions/workflows/ci.yml)
@@ -18,11 +18,11 @@
 
 ## 项目简介
 
-部分在线平台的输入框对文本输入做了限制——仅允许粘贴、拦截键盘事件，导致无法正常输入代码或文本。
+AutoTyper 将文本、文件或常用片段逐字符发送到 Windows 输入框。你可以在倒计时期间切换到目标窗口，独立设置每个字符和每行之间的延迟。发送过程不使用剪贴板。
 
-AutoTyper 通过 Windows 消息队列直接注入字符（`PostMessageW` → `WM_CHAR`），不经过剪贴板、不触发键盘 Hook，在目标窗口中模拟真实的逐字符输入。
+**当前源码版本 [v2.1.1](CHANGELOG.md)** 修复了首行缩进丢失、末尾多出回车和部分生僻字、Emoji 乱码的问题。投递失败时，程序会停止并显示已发送字符数。GUI 会自动保存四项输入设置。
 
-v2.0 起项目由 Python 全面重写为 **Rust**：零运行时依赖、单文件 EXE、毫秒级启动。原 Python 实现归档于 [`legacy-python/`](legacy-python/)。
+v2.0 起使用 **Rust** 构建单文件 EXE。原 Python 实现归档于 [`legacy-python/`](legacy-python/)。
 
 ## 快速开始
 
@@ -30,19 +30,19 @@ v2.0 起项目由 Python 全面重写为 **Rust**：零运行时依赖、单文�
 
 从 [GitHub Releases](https://github.com/Freon793/AutoTyper/releases) 下载最新版 `AutoTyper-vX.Y.Z-win64.exe`，双击即可运行。
 
-发行版由 GitHub Actions 在干净环境中自动构建，与本仓库源码严格对应。
+发行版由 GitHub Actions 根据版本标签构建。请核对下载文件的版本号，如需使用尚未发布的源码版本，可按下方步骤构建。
 
 ### 方式二：源码构建
 
 环境要求：
 
 - Windows 10 / 11
-- [Rust](https://rustup.rs/) 1.74 或更高版本（stable-msvc 工具链）
+- [Rust](https://rustup.rs/) 1.88 或更高版本（Windows x64 MSVC，按锁定依赖要求，实测 1.98.1）
 
 ```bash
 git clone https://github.com/Freon793/AutoTyper.git
 cd AutoTyper
-cargo build --release
+cargo build --release --locked
 # 产物：target\release\AutoTyper.exe
 ```
 
@@ -82,14 +82,14 @@ AutoTyper.exe --cli --list-snippets
 
 | 功能 | 说明 |
 |------|------|
-| 字符级注入 | `PostMessageW(WM_CHAR)` 逐字符输入，完整支持 Unicode |
+| 字符级注入 | `PostMessageW(WM_CHAR)` 逐字符输入，按 UTF-16 发送，支持生僻字和 Emoji |
 | 速度可调 | 字符间隔 5–100ms，行间延迟独立配置 |
 | 倒计时启动 | 可配置倒计时，预留切换目标窗口的时间 |
-| 紧急停止 | 鼠标移至屏幕四角或 `Ctrl+C` 立即中断 |
+| 紧急停止 | GUI 点击「停止」，CLI 按 `Ctrl+C`。也可启用鼠标移至主屏幕四角停止 |
 | 双模式 | 图形界面（egui）与命令行 |
-| 文本片段管理 | 保存、加载、导入导出多段常用文本 |
+| 文本片段管理 | GUI 保存、导入和导出片段，CLI 列出或按名称使用片段 |
 | Markdown 转纯文本 | 一键去掉 AI 输出内容里的 Markdown 记号（表格按显示宽度对齐、LaTeX 白名单转换），用于不支持 Markdown 的输入框 |
-| 配置持久化 | 用户偏好保存在 `config.json` |
+| 配置持久化 | GUI 调整的参数自动保存在 `config.json` |
 | 原生 Win32 FFI | 手写 FFI 声明，不依赖 windows crate，二进制体积小 |
 
 ## 项目结构
@@ -125,7 +125,7 @@ AutoTyper/
 
 ## 配置说明
 
-首次运行时会在程序目录自动生成 `config.json`（默认值同 `config.example.json`）。该文件保存用户本地数据，不纳入版本控制。
+首次运行时会在当前工作目录自动生成 `config.json`（默认值同 `config.example.json`）。该文件保存用户本地数据，不纳入版本控制。
 
 ```json
 {
@@ -145,25 +145,25 @@ AutoTyper/
 | `failsafe` | bool | `true` | 启用鼠标紧急停止 |
 | `snippets` | object | `{}` | 已保存的文本片段，格式 `{名称: 内容}` |
 
-配置格式与 v1.x 完全兼容，升级后可直接沿用原有 `config.json`。
+升级时可沿用原有 `config.json`。GUI 会保存字符间隔、行间延迟、倒计时和紧急停止开关。配置写入时先生成临时文件，再替换原件。遇到无法解析的配置时，程序使用默认值并保留原文件。
 
 ## 工作原理
 
 ```
-用户启动 → 选择目标窗口 → 倒计时 → engine.rs
+用户启动 → 倒计时并切换窗口 → 确定目标 → engine.rs
                                            │
                                            ▼
                                user32::PostMessageW(
                                    hwnd,    // 目标窗口句柄
                                    WM_CHAR, // 0x0102
-                                   char,    // Unicode 码位
-                                   0        // lParam
+                                   char,    // UTF-16 码元
+                                   1        // lParam
                                )
 ```
 
-与 `SendInput` / `keybd_event` 等全局键盘模拟方式不同，`PostMessageW` 直接向目标窗口的消息队列投递消息，不受键盘事件拦截影响。
+倒计时结束时，若前台窗口中获得焦点的是原生 EDIT 子控件，则向它发送文本。原生 EDIT 直接接收回车与制表符，其他目标继续使用成对的 `WM_KEYDOWN` 和 `WM_KEYUP` 消息。
 
-回车与制表符以 `WM_KEYDOWN` / `WM_KEYUP`（`VK_RETURN` / `VK_TAB`）成对发送，保持与真实按键一致的消息序列。
+进度按归一化换行后的 Unicode 标量值计数。投递失败会停止并报告已发送数量，CLI 返回 `4`。投递成功后仍应核对目标程序中的实际内容，目标可能有长度限制或忽略消息。
 
 ## 发行版构建
 
@@ -173,11 +173,11 @@ AutoTyper/
 2. 推送版本标签：
 
    ```bash
-   git tag v2.1.0
-   git push origin v2.1.0
+   git tag v2.1.1
+   git push origin v2.1.1
    ```
 
-3. `release.yml` 工作流在 windows-latest 上先运行 `cargo test`，再执行 `cargo build --release`，产物 `AutoTyper-v2.1.0-win64.exe` 自动发布到 GitHub Releases
+3. `release.yml` 工作流在 windows-latest 上先运行 `cargo test`，再执行 `cargo build --release`，产物 `AutoTyper-v2.1.1-win64.exe` 自动发布到 GitHub Releases
 
 本地手动构建：
 
@@ -193,11 +193,11 @@ cargo build --release
 cargo test
 ```
 
-测试分三层：
+v2.1.1 共 112 项测试，含 101 项单元测试和 11 项 Windows 集成测试。
 
-- 引擎、配置与 Markdown 转换的单元测试（`src/` 内嵌，纯逻辑，不触达真实窗口）
+- 引擎、配置与 Markdown 转换的单元测试（`src/` 内嵌，仅使用隔离的隐藏测试窗口）
 - CLI 解析与输出的单元测试（互斥组、退出码、片段列表、进度条渲染）
-- 端到端注入测试（`tests/window_injection.rs`：创建真实隐藏窗口作为探针，验证 `WM_CHAR` / `WM_KEYDOWN` / `WM_KEYUP` 的完整消息序列与 Unicode 码位）
+- 端到端注入测试（`tests/window_injection.rs`：创建真实隐藏窗口作为探针，验证 `WM_CHAR` / `WM_KEYDOWN` / `WM_KEYUP` 的完整消息序列、UTF-16 码元和原生多行编辑框中的最终文本）
 
 CI 状态由 GitHub Actions 在 Windows 环境自动验证（见 `.github/workflows/ci.yml`）。
 

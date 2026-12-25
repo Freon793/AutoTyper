@@ -33,7 +33,7 @@ body:
     id: version
     attributes:
       label: AutoTyper 版本
-      placeholder: 例如 v1.0.0，或源码运行的 commit hash
+      placeholder: 例如 v2.1.1，或源码运行的 commit hash
     validations:
       required: true
   - type: input
@@ -48,7 +48,7 @@ body:
     id: logs
     attributes:
       label: 日志与截图
-      description: CLI 输出、状态栏信息、报错截图等
+      description: 请提供 CLI 退出码、已发送字符数、状态栏信息或报错截图，并遮挡敏感内容
   - type: checkboxes
     id: duplicate
     attributes:

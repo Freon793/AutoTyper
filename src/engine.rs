@@ -10,6 +10,32 @@ use crate::win32::{
 use std::thread::sleep;
 use std::time::Duration;
 
+/// 消息投递失败时，进度只包含已完整投递的逻辑字符。
+#[derive(Debug)]
+pub struct InputError {
+    pub sent: usize,
+    pub cause: std::io::Error,
+}
+
+impl std::fmt::Display for InputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "输入失败，已发送 {} 个字符（{}）", self.sent, self.cause)
+    }
+}
+
+impl std::error::Error for InputError {}
+
+/// GUI 和 CLI 都显示一位小数，最后一个字符投递成功前不显示 100%。
+pub(crate) fn progress_percent(current: usize, total: usize) -> f32 {
+    if total == 0 {
+        0.0
+    } else if current >= total {
+        100.0
+    } else {
+        (100.0 * current as f32 / total as f32).min(99.9)
+    }
+}
+
 /// 字符输入引擎
 ///
 /// 通过 PostMessageW 向目标窗口逐字符发送 WM_CHAR 消息，
@@ -41,19 +67,21 @@ impl InputEngine {
 
     /// 向目标窗口发送单个 Unicode 字符，返回是否发送成功。
     pub fn send_char(&self, hwnd: HWND, ch: char) -> bool {
-        unsafe { PostMessageW(hwnd, WM_CHAR, ch as u32 as WPARAM, 0) != 0 }
+        hwnd != 0
+            && ch
+                .encode_utf16(&mut [0; 2])
+                .iter()
+                .all(|&unit| unsafe { PostMessageW(hwnd, WM_CHAR, unit as WPARAM, 1) != 0 })
     }
 
     /// 向目标窗口发送按键事件（KeyDown + KeyUp）。
     pub fn send_key(&self, hwnd: HWND, vk_code: u32) -> bool {
-        unsafe {
-            PostMessageW(hwnd, WM_KEYDOWN, vk_code as WPARAM, 0);
+        if hwnd == 0 || unsafe { PostMessageW(hwnd, WM_KEYDOWN, vk_code as WPARAM, 1) } == 0 {
+            return false;
         }
-        sleep(Duration::from_secs_f64(0.005));
-        unsafe {
-            PostMessageW(hwnd, WM_KEYUP, vk_code as WPARAM, 0);
-        }
-        true
+        sleep(Duration::from_millis(5));
+        // 第 30、31 位表示之前按下、现在释放，避免重复翻译为字符。
+        unsafe { PostMessageW(hwnd, WM_KEYUP, vk_code as WPARAM, 0xC000_0001u32 as isize) != 0 }
     }
 
     /// 向目标窗口逐字符输入文本，返回已发送的字符总数。
@@ -65,16 +93,48 @@ impl InputEngine {
         &self,
         hwnd: HWND,
         text: &str,
-        mut progress: Option<G>,
-        mut cancel: Option<F>,
+        progress: Option<G>,
+        cancel: Option<F>,
     ) -> usize
     where
         F: FnMut() -> bool,
         G: FnMut(usize, usize),
     {
-        // 归一化换行符：`\r\n` 里的 `\r` 若原样投递会作为字符发出去
-        // （WM_CHAR 码位 13），在目标输入框里多敲出空行。
-        // 剪贴板粘贴与 Windows 下的文本文件都常见 CRLF。
+        self.try_type_text(hwnd, text, progress, cancel)
+            .unwrap_or_else(|err| err.sent)
+    }
+
+    /// 与 type_text 共用计数规则，另将投递错误返回给 GUI 和 CLI。
+    /// 成功只表示系统接收了消息，目标应用可能忽略它。
+    pub fn try_type_text<F, G>(
+        &self,
+        hwnd: HWND,
+        text: &str,
+        mut progress: Option<G>,
+        mut cancel: Option<F>,
+    ) -> Result<usize, InputError>
+    where
+        F: FnMut() -> bool,
+        G: FnMut(usize, usize),
+    {
+        if hwnd == 0 {
+            return Err(InputError {
+                sent: 0,
+                cause: std::io::Error::new(std::io::ErrorKind::NotFound, "未找到目标窗口"),
+            });
+        }
+        let delay = |secs| {
+            Duration::try_from_secs_f64(secs).map_err(|_| InputError {
+                sent: 0,
+                cause: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "输入间隔或行间延迟无效",
+                ),
+            })
+        };
+        let interval = delay(self.interval)?;
+        let line_delay = delay(self.line_delay)?;
+        // CRLF、CR、LF 统一按一个逻辑字符投递、计数和延时。
         let owned;
         let text: &str = if text.contains('\r') {
             owned = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -83,50 +143,34 @@ impl InputEngine {
             text
         };
 
-        let lines: Vec<&str> = text.split('\n').collect();
-        let total_lines = lines.len();
-        let total_chars = text.chars().count();
-        let mut chars_sent: usize = 0;
-
-        let cancelled = |cancel: &mut Option<F>| -> bool { cancel.as_mut().map_or(false, |f| f()) };
-
-        for (line_idx, line) in lines.iter().enumerate() {
-            if cancelled(&mut cancel) {
+        let total = text.chars().count();
+        let native_edit = crate::win32::is_native_edit(hwnd);
+        let mut sent = 0;
+        for ch in text.chars() {
+            if cancel.as_mut().is_some_and(|check| check()) {
                 break;
             }
-
-            if line.is_empty() {
-                self.send_key(hwnd, VK_RETURN);
-                sleep(Duration::from_secs_f64(self.line_delay));
-                continue;
+            let posted = match ch {
+                '\n' if !native_edit => self.send_key(hwnd, VK_RETURN),
+                '\t' if !native_edit => self.send_key(hwnd, VK_TAB),
+                '\n' => self.send_char(hwnd, '\r'),
+                _ => self.send_char(hwnd, ch),
+            };
+            if !posted {
+                return Err(InputError {
+                    sent,
+                    cause: std::io::Error::last_os_error(),
+                });
             }
-
-            for ch in line.chars() {
-                if cancelled(&mut cancel) {
-                    return chars_sent;
-                }
-
-                if ch == '\t' {
-                    self.send_key(hwnd, VK_TAB);
-                } else {
-                    self.send_char(hwnd, ch);
-                }
-                sleep(Duration::from_secs_f64(self.interval));
-                chars_sent += 1;
-
-                if let Some(cb) = progress.as_mut() {
-                    cb(chars_sent, total_chars);
-                }
+            sent += 1;
+            if let Some(cb) = progress.as_mut() {
+                cb(sent, total);
             }
-
-            // 换行（最后一行除外）
-            if line_idx < total_lines - 1 {
-                self.send_key(hwnd, VK_RETURN);
-                sleep(Duration::from_secs_f64(self.line_delay));
+            if sent < total {
+                sleep(if ch == '\n' { line_delay } else { interval });
             }
         }
-
-        chars_sent
+        Ok(sent)
     }
 
     /// 获取当前前台窗口句柄
@@ -145,8 +189,29 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    /// 向 hwnd=0 投递是线程消息，不触达任何真实窗口，可安全用于逻辑测试
-    const NULL_HWND: HWND = 0;
+    use crate::win32::TestWindow;
+
+    #[test]
+    fn target_closes_after_first_character() {
+        for text in ["ab", "a\n", "a\t", "a🐱"] {
+            let mut window = Some(TestWindow::new());
+            let hwnd = window.as_ref().unwrap().0;
+            let mut seen = vec![];
+            let err = InputEngine::new(0., 0.)
+                .try_type_text(
+                    hwnd,
+                    text,
+                    Some(|i, n| {
+                        seen.push((i, n));
+                        drop(window.take());
+                    }),
+                    None::<fn() -> bool>,
+                )
+                .unwrap_err();
+            assert_eq!(err.sent, 1);
+            assert_eq!(seen, [(1, 2)]);
+        }
+    }
 
     #[test]
     fn default_values() {
@@ -166,7 +231,7 @@ mod tests {
     fn types_all_chars_without_cancel() {
         let engine = InputEngine::new(0.0, 0.0);
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "abc",
             None::<fn(usize, usize)>,
             None::<fn() -> bool>,
@@ -179,7 +244,7 @@ mod tests {
         let engine = InputEngine::new(0.0, 0.0);
         let seen = Cell::new((0usize, 0usize));
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "abcd",
             Some(|cur: usize, total: usize| seen.set((cur, total))),
             None::<fn() -> bool>,
@@ -193,7 +258,7 @@ mod tests {
         let engine = InputEngine::new(0.0, 0.0);
         let calls = Cell::new(0u32);
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "abcdefghij",
             None::<fn(usize, usize)>,
             Some(|| {
@@ -201,25 +266,28 @@ mod tests {
                 calls.get() > 4
             }),
         );
-        // 回调顺序：行起始检查 1 次，随后每字符「先检查后发送」——
-        // 第 2/3/4 次回调放行 a/b/c，第 5 次回调（>4）触发取消，故发送 3 个字符
-        assert_eq!(sent, 3);
+        assert_eq!(sent, 4);
         assert!(sent < 10);
     }
 
     #[test]
     fn cancel_before_first_char() {
         let engine = InputEngine::new(0.0, 0.0);
-        let sent = engine.type_text(NULL_HWND, "abcdef", None::<fn(usize, usize)>, Some(|| true));
+        let sent = engine.type_text(
+            TestWindow::new().0,
+            "abcdef",
+            None::<fn(usize, usize)>,
+            Some(|| true),
+        );
         assert_eq!(sent, 0);
     }
 
     #[test]
-    fn multi_line_cancel_checked_per_char_and_line() {
+    fn multi_line_cancel_checked_before_each_character() {
         let engine = InputEngine::new(0.0, 0.0);
         let checks = Cell::new(0u32);
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "ab\ncd",
             None::<fn(usize, usize)>,
             Some(|| {
@@ -227,9 +295,8 @@ mod tests {
                 false
             }),
         );
-        assert_eq!(sent, 4);
-        // 每个字符 + 每行起始都会检查
-        assert!(checks.get() >= 4);
+        assert_eq!(sent, 5);
+        assert_eq!(checks.get(), 5);
     }
 
     #[test]
@@ -238,7 +305,7 @@ mod tests {
         let engine = InputEngine::new(0.0, 0.0);
         let last_total = Cell::new(0usize);
         engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "ab\ncd",
             Some(|_cur: usize, total: usize| last_total.set(total)),
             None::<fn() -> bool>,
@@ -250,7 +317,7 @@ mod tests {
     fn unicode_chars_supported() {
         let engine = InputEngine::new(0.0, 0.0);
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "你好，世界！∈∀",
             None::<fn(usize, usize)>,
             None::<fn() -> bool>,
@@ -261,27 +328,26 @@ mod tests {
 
     #[test]
     fn crlf_normalized_instead_of_typing_carriage_return() {
-        // `\r` 不能被当作字符投递：CRLF 应归一为单个换行。
-        // 未归一化时 "ab\r\ncd" 会发出 5 个字符（含 \r）。
+        // CRLF 归一化为一次换行，计一个字符。
         let engine = InputEngine::new(0.0, 0.0);
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "ab\r\ncd",
             None::<fn(usize, usize)>,
             None::<fn() -> bool>,
         );
-        assert_eq!(sent, 4);
+        assert_eq!(sent, 5);
     }
 
     #[test]
     fn lone_carriage_return_normalized() {
         let engine = InputEngine::new(0.0, 0.0);
         let sent = engine.type_text(
-            NULL_HWND,
+            TestWindow::new().0,
             "a\rb",
             None::<fn(usize, usize)>,
             None::<fn() -> bool>,
         );
-        assert_eq!(sent, 2);
+        assert_eq!(sent, 3);
     }
 }

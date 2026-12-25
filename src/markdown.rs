@@ -699,11 +699,7 @@ fn parse_math(cs: &[char], i: usize) -> Option<(String, usize)> {
         return None;
     }
     let content: String = cs[i + 1..j].iter().collect();
-    if content
-        .chars()
-        .next_back()
-        .map_or(true, |c| c.is_whitespace())
-    {
+    if content.chars().next_back().is_none_or(char::is_whitespace) {
         return None;
     }
     Some((content, j + 1))
@@ -879,7 +875,7 @@ fn right_flanking(prev: Option<char>, next: Option<char>) -> bool {
 
 /// 左侧为边界或空白
 fn ws_or_boundary(c: Option<char>) -> bool {
-    c.map_or(true, |c| c.is_whitespace())
+    c.is_none_or(char::is_whitespace)
 }
 
 /// 是否为标点（ASCII 标点或中日韩标点）

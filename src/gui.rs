@@ -5,7 +5,7 @@
 //! 输入工作在后台线程执行，通过共享状态与界面通信；
 //! 「停止」按钮与鼠标四角紧急停止通过取消回调协作生效。
 
-use crate::config::ConfigManager;
+use crate::config::{AppConfig, ConfigManager};
 use crate::engine::InputEngine;
 use crate::win32::mouse_at_screen_corner;
 use eframe::egui;
@@ -25,14 +25,30 @@ struct WorkerShared {
     running: bool,
 }
 
-pub struct AutoTyperApp {
-    config: ConfigManager,
-    text: String,
-
+#[derive(Clone, Copy, PartialEq)]
+struct Preferences {
     interval_ms: i32,
     line_delay_ms: i32,
     countdown_s: i32,
     failsafe: bool,
+}
+
+impl From<&AppConfig> for Preferences {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            interval_ms: ((config.interval * 1000.0).round() as i32).clamp(5, 100),
+            line_delay_ms: ((config.line_delay * 1000.0).round() as i32).clamp(10, 200),
+            countdown_s: config.countdown.clamp(1, 30) as i32,
+            failsafe: config.failsafe,
+        }
+    }
+}
+
+pub struct AutoTyperApp {
+    config: ConfigManager,
+    text: String,
+    prefs: Preferences,
+    saved_prefs: Preferences,
 
     running: bool,
     stop_flag: Arc<AtomicBool>,
@@ -47,12 +63,14 @@ pub struct AutoTyperApp {
 
 impl AutoTyperApp {
     fn new() -> Self {
-        let config = ConfigManager::open_default();
+        Self::with_config(ConfigManager::open_default())
+    }
+
+    fn with_config(config: ConfigManager) -> Self {
+        let prefs = Preferences::from(&config.config);
         Self {
-            interval_ms: (config.config.interval * 1000.0).round() as i32,
-            line_delay_ms: (config.config.line_delay * 1000.0).round() as i32,
-            countdown_s: config.config.countdown.clamp(1, 30) as i32,
-            failsafe: config.config.failsafe,
+            prefs,
+            saved_prefs: prefs,
             config,
             text: String::new(),
             running: false,
@@ -64,6 +82,34 @@ impl AutoTyperApp {
             })),
             snippet_dialog: None,
             markdown_undo: None,
+        }
+    }
+
+    fn save_preferences(&mut self) {
+        let old = self.saved_prefs;
+        let new = self.prefs;
+        if new == old {
+            return;
+        }
+        // 仅写用户改动过的值，保留 CLI 设置的范围外参数和其他实例新增的片段。
+        if self.config.update(|cfg| {
+            if new.interval_ms != old.interval_ms {
+                cfg.interval = f64::from(new.interval_ms) / 1000.;
+            }
+            if new.line_delay_ms != old.line_delay_ms {
+                cfg.line_delay = f64::from(new.line_delay_ms) / 1000.;
+            }
+            if new.countdown_s != old.countdown_s {
+                cfg.countdown = i64::from(new.countdown_s);
+            }
+            if new.failsafe != old.failsafe {
+                cfg.failsafe = new.failsafe;
+            }
+            true
+        }) {
+            self.saved_prefs = new;
+        } else {
+            self.set_status("参数保存失败，请检查配置文件格式和写入权限");
         }
     }
 
@@ -112,12 +158,14 @@ impl AutoTyperApp {
         if name.is_empty() {
             return;
         }
-        let content = self.text.trim().to_string();
-        if content.is_empty() {
+        if self.text.trim().is_empty() {
             warning_dialog("文本为空，无法保存");
             return;
         }
-        self.config.add_snippet(&name, &content);
+        if !self.config.add_snippet(&name, &self.text) {
+            self.set_status("保存片段失败，请检查配置文件格式和写入权限");
+            return;
+        }
         self.markdown_undo = None;
         self.set_status(&format!("已保存片段: {name}"));
     }
@@ -176,7 +224,7 @@ impl AutoTyperApp {
     fn show_about(&self) {
         rfd::MessageDialog::new()
             .set_title("关于 AutoTyper")
-            .set_description(&format!(
+            .set_description(format!(
                 "AutoTyper v{}\n\n智能字符输入助手\n通过 Windows 消息队列直接注入字符\n\n基于 MIT 许可证开源",
                 crate::VERSION
             ))
@@ -187,12 +235,12 @@ impl AutoTyperApp {
     // ---- 输入控制 ----
 
     fn start_typing(&mut self, _ctx: &egui::Context) {
-        let text = self.text.trim().to_string();
-        if text.is_empty() {
+        if self.text.trim().is_empty() {
             warning_dialog("请输入要输入的文本");
             return;
         }
 
+        let text = self.text.clone();
         // 开始输入后不再保留转换撤销点
         self.markdown_undo = None;
         self.running = true;
@@ -204,25 +252,12 @@ impl AutoTyperApp {
             shared.running = true;
         }
 
-        let interval = self.interval_ms.max(0) as f64 / 1000.0;
-        let line_delay = self.line_delay_ms.max(0) as f64 / 1000.0;
-        let countdown = self.countdown_s.max(0);
-        let failsafe = self.failsafe;
-
+        let prefs = self.prefs;
         let stop_flag = Arc::clone(&self.stop_flag);
         let shared = Arc::clone(&self.shared);
 
         std::thread::spawn(move || {
-            typing_worker(
-                text,
-                countdown,
-                failsafe,
-                interval,
-                line_delay,
-                stop_flag,
-                shared,
-                InputEngine::get_foreground_window,
-            );
+            typing_worker(text, prefs, stop_flag, shared, crate::win32::input_target);
         });
     }
 
@@ -359,7 +394,7 @@ impl AutoTyperApp {
                             ui.add(
                                 egui::ProgressBar::new(progress / 100.0)
                                     .desired_width(200.0)
-                                    .show_percentage(),
+                                    .text(format!("{progress:.1}%")),
                             );
                         });
                     });
@@ -368,6 +403,7 @@ impl AutoTyperApp {
     }
 
     fn draw_control_panel(&mut self, ctx: &egui::Context) {
+        let before = self.prefs;
         egui::TopBottomPanel::bottom("control_panel")
             .resizable(false)
             .show(ctx, |ui| {
@@ -376,23 +412,29 @@ impl AutoTyperApp {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label("字符间隔(ms):");
-                        ui.add(egui::Slider::new(&mut self.interval_ms, 5..=100));
-                        ui.label(format!("{}ms", self.interval_ms));
+                        ui.add(egui::Slider::new(&mut self.prefs.interval_ms, 5..=100));
+                        ui.label(format!("{}ms", self.prefs.interval_ms));
 
                         ui.add_space(16.0);
                         ui.label("行间延迟(ms):");
-                        ui.add(egui::Slider::new(&mut self.line_delay_ms, 10..=200));
-                        ui.label(format!("{}ms", self.line_delay_ms));
+                        ui.add(egui::Slider::new(&mut self.prefs.line_delay_ms, 10..=200));
+                        ui.label(format!("{}ms", self.prefs.line_delay_ms));
                     });
                     ui.horizontal(|ui| {
                         ui.label("倒计时(s):");
-                        ui.add(egui::DragValue::new(&mut self.countdown_s).range(1..=30));
+                        ui.add(egui::DragValue::new(&mut self.prefs.countdown_s).range(1..=30));
 
                         ui.add_space(16.0);
-                        ui.checkbox(&mut self.failsafe, "启用紧急停止（鼠标移至屏幕四角）");
+                        ui.checkbox(&mut self.prefs.failsafe, "启用紧急停止（鼠标移至屏幕四角）");
                     });
                 });
             });
+        // 拖动过程中不频繁写盘，松手或键盘修改后保存。
+        if ctx
+            .input(|i| i.pointer.any_released() || (before != self.prefs && !i.pointer.any_down()))
+        {
+            self.save_preferences();
+        }
     }
 
     fn draw_text_area(&mut self, ctx: &egui::Context) {
@@ -479,6 +521,10 @@ impl AutoTyperApp {
 }
 
 impl eframe::App for AutoTyperApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_preferences();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 工作线程运行期间保持界面刷新（约 20fps，对应 Python 版 after(50) 轮询）
         if self.running {
@@ -502,14 +548,10 @@ impl eframe::App for AutoTyperApp {
 /// 输入工作线程主体（对应 Python 版 _typing_worker）。
 ///
 /// `get_hwnd` 在倒计时结束后调用，取得当时前台窗口句柄——
-/// 用户正是在倒计时期间切换到目标窗口的。测试可注入返回 0 的
-/// 提供者（线程消息队列），避免向真实桌面注入按键。
+/// 测试仅使用专用隐藏窗口或模拟找不到窗口。
 fn typing_worker<F>(
     text: String,
-    countdown: i32,
-    failsafe: bool,
-    interval: f64,
-    line_delay: f64,
+    prefs: Preferences,
     stop_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<WorkerShared>>,
     get_hwnd: F,
@@ -525,7 +567,7 @@ fn typing_worker<F>(
     };
 
     // 倒计时
-    for i in (1..=countdown).rev() {
+    for i in (1..=prefs.countdown_s).rev() {
         if stopped() {
             set_status("已取消输入".to_string());
             finish();
@@ -547,41 +589,41 @@ fn typing_worker<F>(
 
     set_status("正在输入...".to_string());
     let hwnd = get_hwnd();
-    let engine = InputEngine::new(interval, line_delay);
+    let engine = InputEngine::new(
+        f64::from(prefs.interval_ms) / 1000.0,
+        f64::from(prefs.line_delay_ms) / 1000.0,
+    );
 
-    let failsafe_hit = Arc::new(AtomicBool::new(false));
-    let failsafe_hit_cb = Arc::clone(&failsafe_hit);
-    let shared_progress = Arc::clone(&shared);
-    let stop_cb = Arc::clone(&stop_flag);
-
-    let chars_sent = engine.type_text(
+    let mut failsafe_hit = false;
+    let result = engine.try_type_text(
         hwnd,
         &text,
-        Some(move |current: usize, total: usize| {
-            let percent = if total > 0 {
-                current as f64 / total as f64 * 100.0
-            } else {
-                0.0
-            };
-            let mut s = shared_progress.lock().unwrap();
-            s.progress = percent as f32;
+        Some(|current, total| {
+            let percent = crate::engine::progress_percent(current, total);
+            let mut s = shared.lock().unwrap();
+            s.progress = percent;
             s.status = format!("正在输入... {percent:.1}%");
         }),
-        Some(move || -> bool {
-            if stop_cb.load(Ordering::SeqCst) {
+        Some(|| {
+            if stopped() {
                 return true;
             }
-            if failsafe && mouse_at_screen_corner(2) {
-                failsafe_hit_cb.store(true, Ordering::SeqCst);
-                return true;
-            }
-            false
+            failsafe_hit = prefs.failsafe && mouse_at_screen_corner(2);
+            failsafe_hit
         }),
     );
 
-    if stop_flag.load(Ordering::SeqCst) {
+    let chars_sent = match result {
+        Ok(sent) => sent,
+        Err(err) => {
+            set_status(err.to_string());
+            finish();
+            return;
+        }
+    };
+    if stopped() {
         set_status(format!("已停止，已发送 {chars_sent} 个字符"));
-    } else if failsafe_hit.load(Ordering::SeqCst) {
+    } else if failsafe_hit {
         set_status(format!("紧急停止，已发送 {chars_sent} 个字符"));
     } else {
         let mut s = shared.lock().unwrap();
@@ -657,6 +699,118 @@ pub fn run_gui() {
 mod tests {
     use super::*;
 
+    use crate::config::tests::TempDir;
+
+    const IMMEDIATE: Preferences = Preferences {
+        interval_ms: 0,
+        line_delay_ms: 0,
+        countdown_s: 0,
+        failsafe: false,
+    };
+
+    #[test]
+    fn snippet_preserves_code_and_reports_failed_save() {
+        let dir = TempDir::new();
+        let path = dir.join("config.json");
+        let mut app = AutoTyperApp::with_config(ConfigManager::new(&path));
+        let code = "    x = 1\n\tprint(x)  \n";
+        app.text = code.into();
+        app.confirm_save_snippet(" code ".into());
+        assert_eq!(ConfigManager::new(&path).get_snippets()["code"], code);
+        app.config.config_path = dir.join("absent/config.json");
+        app.confirm_save_snippet("new".into());
+        assert!(app.shared.lock().unwrap().status.contains("失败"));
+        assert!(!app.config.get_snippets().contains_key("new"));
+    }
+
+    #[test]
+    fn gui_checkbox_saves_without_exiting() {
+        let dir = TempDir::new();
+        let path = dir.join("config.json");
+        let mut app = AutoTyperApp::with_config(ConfigManager::new(&path));
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(780., 620.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.draw_control_panel(ctx),
+            )
+        };
+        frame(vec![]);
+        let panel = frame(vec![]);
+        let pos = panel
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("启用紧急停止") => {
+                    Some(t.pos + egui::vec2(4., 6.))
+                }
+                _ => None,
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(!ConfigManager::new(path).config.failsafe);
+    }
+
+    #[test]
+    fn edited_preferences_survive_exit_and_keep_other_snippets() {
+        let dir = TempDir::new();
+        let path = dir.join("config.json");
+        let mut app = AutoTyperApp::with_config(ConfigManager::new(&path));
+        assert!(ConfigManager::new(&path).add_snippet("other", "123"));
+        app.prefs.interval_ms = 21;
+        app.prefs.line_delay_ms = 91;
+        app.prefs.countdown_s = 9;
+        app.prefs.failsafe = false;
+        eframe::App::on_exit(&mut app, None);
+        let loaded = AutoTyperApp::with_config(ConfigManager::new(&path));
+        assert_eq!(
+            (
+                loaded.prefs.interval_ms,
+                loaded.prefs.line_delay_ms,
+                loaded.prefs.countdown_s,
+                loaded.prefs.failsafe
+            ),
+            (21, 91, 9, false)
+        );
+        assert_eq!(loaded.config.get_snippets()["other"], "123");
+    }
+
+    #[test]
+    fn missing_target_reports_failure_without_progress() {
+        let shared = Arc::new(Mutex::new(WorkerShared {
+            running: true,
+            ..Default::default()
+        }));
+        typing_worker(
+            "abc".into(),
+            IMMEDIATE,
+            Arc::new(AtomicBool::new(false)),
+            shared.clone(),
+            || 0,
+        );
+        let s = shared.lock().unwrap();
+        assert!(s.status.contains("失败"), "{}", s.status);
+        assert!(!s.running);
+        assert_eq!(s.progress, 0.);
+    }
+
     #[test]
     fn worker_cancel_during_countdown() {
         // 倒计时期间按下停止：工作线程应立即结束并给出「已取消输入」
@@ -666,14 +820,12 @@ mod tests {
             progress: 0.0,
             running: true,
         }));
-        let ctx = egui::Context::default();
-        let _ = ctx;
         typing_worker(
             "hello".to_string(),
-            3,
-            false,
-            0.0,
-            0.0,
+            Preferences {
+                countdown_s: 3,
+                ..IMMEDIATE
+            },
             Arc::clone(&stop),
             Arc::clone(&shared),
             || 0isize,
@@ -686,8 +838,7 @@ mod tests {
 
     #[test]
     fn worker_stop_midway_reports_stopped() {
-        // countdown=0、目标为线程消息队列（hwnd=0，不触达真实窗口）；
-        // 发送 2 个字符后置停止位，应报告「已停止」
+        // 对专用隐藏窗口发送，输入过程中置停止位。
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(WorkerShared {
             status: String::new(),
@@ -696,16 +847,17 @@ mod tests {
         }));
         let stop_cb = Arc::clone(&stop);
         let shared_cb = Arc::clone(&shared);
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
+            let window = crate::win32::TestWindow::new();
             typing_worker(
                 "abcdefgh".to_string(),
-                0,
-                false,
-                0.01,
-                0.0,
+                Preferences {
+                    interval_ms: 10,
+                    ..IMMEDIATE
+                },
                 stop_cb,
                 shared_cb,
-                || 0isize,
+                || window.0,
             );
         });
         // 等输入开始后按下停止
@@ -716,12 +868,7 @@ mod tests {
             }
         }
         stop.store(true, Ordering::SeqCst);
-        for _ in 0..200 {
-            sleep(Duration::from_millis(5));
-            if !shared.lock().unwrap().running {
-                break;
-            }
-        }
+        worker.join().unwrap();
         let s = shared.lock().unwrap();
         assert!(!s.running);
         assert!(
@@ -740,15 +887,13 @@ mod tests {
             progress: 0.0,
             running: true,
         }));
+        let window = crate::win32::TestWindow::new();
         typing_worker(
             "abc".to_string(),
-            0,
-            false,
-            0.0,
-            0.0,
+            IMMEDIATE,
             stop,
             Arc::clone(&shared),
-            || 0isize,
+            || window.0,
         );
         let s = shared.lock().unwrap();
         assert_eq!(s.status, "输入完成，共发送 3 个字符");

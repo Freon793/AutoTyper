@@ -6,6 +6,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// 文本片段表 {名称: 内容}（保持插入顺序，与 Python dict 语义一致）
@@ -79,26 +80,64 @@ impl ConfigManager {
     /// - 文件损坏：使用默认配置（不写盘，与 Python 版行为一致）
     /// - 缺失键：按字段默认值补齐（serde default）
     pub fn load(&mut self) {
-        if self.config_path.exists() {
-            match fs::read_to_string(&self.config_path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<AppConfig>(&s).map_err(|e| e.to_string()))
-            {
-                Ok(config) => self.config = config,
-                Err(_) => self.config = AppConfig::default(),
+        self.config = match self.read_current() {
+            Ok(Some(config)) => config,
+            Ok(None) => {
+                let config = AppConfig::default();
+                let _ = self.write_config(&config);
+                config
             }
-        } else {
-            self.config = AppConfig::default();
-            self.save();
+            Err(_) => AppConfig::default(),
+        };
+    }
+
+    fn read_current(&self) -> io::Result<Option<AppConfig>> {
+        match fs::read(&self.config_path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
-    /// 将当前配置保存到文件（UTF-8、两空格缩进、非 ASCII 原样输出）
-    pub fn save(&self) -> bool {
-        match serde_json::to_string_pretty(&self.config) {
-            Ok(text) => fs::write(&self.config_path, text).is_ok(),
-            Err(_) => false,
+    /// 在同一目录完整写好临时文件再替换，写入或替换失败时保留原件。
+    fn write_config(&self, config: &AppConfig) -> io::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let data = serde_json::to_vec_pretty(config)?;
+        let tmp = self.config_path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let result = file.write_all(&data).and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|_| fs::rename(&tmp, &self.config_path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        result
+    }
+
+    /// 损坏或无法读取的配置不能被默认值覆盖。
+    pub fn save(&self) -> bool {
+        self.read_current().is_ok() && self.write_config(&self.config).is_ok()
+    }
+
+    /// 合并磁盘上的最新片段和设置。替换成功后才更新内存。
+    pub(crate) fn update(&mut self, change: impl FnOnce(&mut AppConfig) -> bool) -> bool {
+        let Ok(current) = self.read_current() else {
+            return false;
+        };
+        let mut next = current.unwrap_or_else(|| self.config.clone());
+        if !change(&mut next) || self.write_config(&next).is_err() {
+            return false;
+        }
+        self.config = next;
+        true
     }
 
     /// 获取所有文本片段
@@ -108,19 +147,17 @@ impl ConfigManager {
 
     /// 添加或更新文本片段（立即保存）
     pub fn add_snippet(&mut self, name: &str, content: &str) -> bool {
-        self.config
-            .snippets
-            .insert(name.to_string(), content.to_string());
-        self.save()
+        self.update(|config| {
+            config
+                .snippets
+                .insert(name.to_string(), content.to_string());
+            true
+        })
     }
 
     /// 删除文本片段（立即保存）；不存在时返回 false
     pub fn remove_snippet(&mut self, name: &str) -> bool {
-        if self.config.snippets.shift_remove(name).is_some() {
-            self.save()
-        } else {
-            false
-        }
+        self.update(|config| config.snippets.shift_remove(name).is_some())
     }
 
     /// 导出文本片段到 JSON 文件
@@ -137,36 +174,34 @@ impl ConfigManager {
             .ok()
             .and_then(|s| serde_json::from_str::<Snippets>(&s).ok());
         match parsed {
-            Some(snippets) => {
-                for (name, content) in snippets {
-                    self.config.snippets.insert(name, content);
-                }
-                self.save()
-            }
+            Some(snippets) => self.update(|config| {
+                config.snippets.extend(snippets);
+                true
+            }),
             None => false,
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static TEST_SEQ: AtomicU32 = AtomicU32::new(0);
 
     /// 每个测试独立的临时目录（避免并行测试互相干扰）
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let n = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
             let pid = std::process::id();
             let path = std::env::temp_dir().join(format!("autotyper_cfg_test_{pid}_{n}"));
             fs::create_dir_all(&path).unwrap();
             TempDir(path)
         }
-        fn join(&self, name: &str) -> PathBuf {
+        pub(crate) fn join(&self, name: &str) -> PathBuf {
             self.0.join(name)
         }
     }
@@ -265,10 +300,51 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(&path, "invalid json{{{").unwrap();
 
-        let cfg = ConfigManager::new(&path);
+        let mut cfg = ConfigManager::new(&path);
         assert_eq!(cfg.config.interval, 0.01);
+        assert!(!cfg.add_snippet("new", "text"));
+        assert!(!cfg.save());
         // 与 Python 版一致：损坏时不覆盖原文件
         assert_eq!(fs::read_to_string(&path).unwrap(), "invalid json{{{");
+    }
+
+    #[test]
+    fn failed_snippet_changes_leave_memory_and_disk_untouched() {
+        let dir = TempDir::new();
+        let path = dir.join("config.json");
+        let mut cfg = ConfigManager::new(&path);
+        assert!(cfg.add_snippet("old", "123"));
+        let original = cfg.config.clone();
+        cfg.config_path = dir.join("absent/config.json");
+        assert!(!cfg.add_snippet("new", "456"));
+        assert_eq!(cfg.config, original);
+        assert!(!cfg.remove_snippet("old"));
+        assert_eq!(cfg.config, original);
+        let import = dir.join("import.json");
+        fs::write(&import, r#"{"old":"overwritten"}"#).unwrap();
+        assert!(!cfg.import_snippets(&import));
+        assert_eq!(cfg.config, original);
+        assert_eq!(ConfigManager::new(path).config, original);
+    }
+
+    #[test]
+    fn locked_config_cannot_be_truncated_or_leave_a_temp_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = TempDir::new();
+        let path = dir.join("config.json");
+        let mut cfg = ConfigManager::new(&path);
+        assert!(cfg.add_snippet("original", "data"));
+        let bytes = fs::read(&path).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(!cfg.add_snippet("second", "changed"));
+        drop(lock);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert!(cfg.add_snippet("second", "changed"));
     }
 
     #[test]

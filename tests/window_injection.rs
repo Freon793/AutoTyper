@@ -4,12 +4,11 @@
 //!
 //! 对应 Python 版发布验证用的 WM_CHAR 探针目标程序。
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, clippy::upper_case_acronyms)] // 沿用 Win32 类型名称
 
 use autotyper::engine::InputEngine;
 use autotyper::win32::{GetForegroundWindow, VK_RETURN, VK_TAB, WM_CHAR, WM_KEYDOWN, WM_KEYUP};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 type HWND = isize;
 type WPARAM = usize;
@@ -61,6 +60,8 @@ extern "system" {
     ) -> HWND;
     fn DefWindowProcW(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const MSG) -> i32;
+    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, capacity: i32) -> i32;
     fn DispatchMessageW(msg: *const MSG) -> LRESULT;
     fn DestroyWindow(hwnd: HWND) -> i32;
 }
@@ -141,41 +142,15 @@ fn run_probe(payload: &str) -> (usize, Vec<(u32, usize)>) {
             None::<fn() -> bool>,
         );
 
-        // 泵消息直到收满预期数量或超时（消息由本线程队列派发）
-        let expected = count_expected_events(payload);
-        let start = Instant::now();
-        while RECEIVED.lock().unwrap().len() < expected && start.elapsed() < Duration::from_secs(5)
-        {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
-                DispatchMessageW(&msg);
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        // 本线程在投递结束后一次排空队列，连多余的事件也要断言。
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&msg);
         }
-
         let received = RECEIVED.lock().unwrap().clone();
         DestroyWindow(hwnd);
         (sent, received)
     }
-}
-
-/// 按 Python 版算法预期 payload 会产生的消息事件数
-fn count_expected_events(payload: &str) -> usize {
-    let lines: Vec<&str> = payload.split('\n').collect();
-    let mut events = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        if line.is_empty() {
-            events += 2; // KEYDOWN + KEYUP
-            continue;
-        }
-        for ch in line.chars() {
-            events += if ch == '\t' { 2 } else { 1 };
-        }
-        if idx < lines.len() - 1 {
-            events += 2;
-        }
-    }
-    events
 }
 
 #[test]
@@ -202,7 +177,7 @@ fn injects_unicode_code_points() {
 #[test]
 fn newline_becomes_return_key_events() {
     let (sent, received) = run_probe("ab\ncd");
-    assert_eq!(sent, 4);
+    assert_eq!(sent, 5);
     assert_eq!(
         received,
         vec![
@@ -235,7 +210,7 @@ fn tab_becomes_tab_key_events() {
 fn empty_line_still_sends_return() {
     // 与 Python 版行为一致：空行也发送 RETURN
     let (sent, received) = run_probe("a\n\nb");
-    assert_eq!(sent, 2);
+    assert_eq!(sent, 4);
     assert_eq!(
         received,
         vec![
@@ -252,7 +227,7 @@ fn empty_line_still_sends_return() {
 #[test]
 fn mixed_payload_full_sequence() {
     let (sent, received) = run_probe("ab\n你\t");
-    assert_eq!(sent, 4);
+    assert_eq!(sent, 5);
     assert_eq!(
         received,
         vec![
@@ -273,4 +248,93 @@ fn foreground_window_handle_is_obtainable() {
     let hwnd = unsafe { GetForegroundWindow() };
     // 测试环境可能没有前台窗口（句柄为 0 也合法），只验证调用不崩溃
     let _ = hwnd;
+}
+
+/// 用真实多行编辑框检查最终文本。按顺序翻译并派发消息，覆盖只看按键序列漏掉的重复换行。
+#[test]
+fn native_edit_preserves_text_and_progress() {
+    let (text, progress) = edit_readback("  A🐱\r\n𠮷\n\n中\r");
+    assert_eq!(text, "  A🐱\r\n𠮷\r\n\r\n中\r\n");
+    assert_eq!(progress, (1..=10).map(|i| (i, 10)).collect::<Vec<_>>());
+}
+
+#[test]
+fn long_multiline_native_edit() {
+    let (text, progress) = edit_readback(&"  ab🐱𠮷\t中 \r\n".repeat(1024));
+    assert_eq!(text, "  ab🐱𠮷\t中 \r\n".repeat(1024));
+    assert_eq!(progress.len(), 10240);
+    assert_eq!(progress.last(), Some(&(10240, 10240)));
+}
+
+fn edit_readback(payload: &str) -> (String, Vec<(usize, usize)>) {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            wide("EDIT").as_ptr(),
+            wide("").as_ptr(),
+            0x0004 | 0x0040 | 0x1000, // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
+            0,
+            0,
+            500,
+            500,
+            0,
+            0,
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null_mut(),
+        );
+        assert_ne!(hwnd, 0);
+        let drain = || {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+        let mut progress = Vec::new();
+        let result = InputEngine::new(0., 0.).try_type_text(
+            hwnd,
+            payload,
+            Some(|i, n| {
+                progress.push((i, n));
+                // 定期处理队列，模拟真实应用在输入期间消费消息。
+                if i % 128 == 0 {
+                    drain();
+                }
+            }),
+            None::<fn() -> bool>,
+        );
+        drain();
+        let mut buf = vec![0u16; payload.len() * 2 + 16];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+        DestroyWindow(hwnd);
+        assert_eq!(result.unwrap(), progress.len());
+        (String::from_utf16(&buf[..len]).unwrap(), progress)
+    }
+}
+
+#[test]
+fn empty_text_and_trailing_newlines() {
+    assert_eq!(run_probe(""), (0, vec![]));
+    let pair = [
+        (WM_KEYDOWN, VK_RETURN as usize),
+        (WM_KEYUP, VK_RETURN as usize),
+    ];
+    assert_eq!(run_probe("\r\n"), (1, pair.to_vec()));
+    assert_eq!(run_probe("\n\r\n"), (2, pair.repeat(2)));
+}
+
+#[test]
+fn utf16_surrogates_count_as_one_character_per_pair() {
+    assert_eq!(
+        run_probe("🐱𠮷"),
+        (
+            2,
+            vec![
+                (WM_CHAR, 0xd83d),
+                (WM_CHAR, 0xdc31),
+                (WM_CHAR, 0xd842),
+                (WM_CHAR, 0xdfb7)
+            ]
+        )
+    );
 }

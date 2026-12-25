@@ -11,7 +11,7 @@
 //! ```
 //! 探针退出后检查 probe_output.txt 内容。
 
-#![allow(non_snake_case)]
+#![allow(non_snake_case, clippy::upper_case_acronyms)] // 沿用 Win32 类型名称
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -100,21 +100,19 @@ const WS_VISIBLE: u32 = 0x10000000;
 const SW_SHOW: i32 = 5;
 
 /// 收到的字符缓冲（退出时一次性写入 probe_output.txt）
-static BUFFER: Mutex<String> = Mutex::new(String::new());
+static BUFFER: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 static CLOSED: Mutex<bool> = Mutex::new(false);
 
 unsafe extern "system" fn probe_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(w as u32) {
-                BUFFER.lock().unwrap().push(ch);
-            }
+            BUFFER.lock().unwrap().push(w as u16);
             0
         }
         WM_KEYDOWN => {
             match w {
-                VK_RETURN => BUFFER.lock().unwrap().push_str("[RETURN]"),
-                VK_TAB => BUFFER.lock().unwrap().push_str("[TAB]"),
+                VK_RETURN => BUFFER.lock().unwrap().extend("[RETURN]".encode_utf16()),
+                VK_TAB => BUFFER.lock().unwrap().extend("[TAB]".encode_utf16()),
                 _ => {}
             }
             DefWindowProcW(hwnd, msg, w, l)
@@ -229,7 +227,7 @@ fn main() {
         }
         DestroyWindow(hwnd);
 
-        let content = BUFFER.lock().unwrap().clone();
+        let content = String::from_utf16_lossy(&BUFFER.lock().unwrap());
         std::fs::write("probe_output.txt", &content).expect("写 probe_output.txt 失败");
         println!(
             "收到 {} 个字符，已写入 probe_output.txt",

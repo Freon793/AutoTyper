@@ -1,9 +1,9 @@
 [package]
 name = "autotyper"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
-rust-version = "1.74"
-description = "智能字符输入助手 — 绕过剪贴板限制，在任何输入框中模拟真实键盘输入"
+rust-version = "1.88"
+description = "Windows 逐字符输入助手，支持文本片段、Markdown 转纯文本和可调输入速度"
 license = "MIT"
 repository = "https://github.com/Freon793/AutoTyper"
 readme = "README.md"
